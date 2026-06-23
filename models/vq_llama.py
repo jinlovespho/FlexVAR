@@ -74,6 +74,55 @@ class VQModel(nn.Module):
         dec = self.decode(quant_b)
         return dec
 
+    def decode_tiled(self, quant, tile_size=64, overlap=8):
+        """Decode large latents by tiling to avoid OOM from the AttnBlock and large feature maps."""
+        B, C, H, W = quant.shape
+        if H <= tile_size and W <= tile_size:
+            return self.decode(quant)
+
+        scale = 16  # spatial upscaling factor (4 x 2× upsamplings in the decoder)
+        stride = tile_size - 2 * overlap
+        out_H, out_W = H * scale, W * scale
+
+        output = torch.zeros(B, 3, out_H, out_W, device=quant.device, dtype=quant.dtype)
+        weight = torch.zeros(1, 1, out_H, out_W, device=quant.device, dtype=quant.dtype)
+
+        def blend1d(n, ov):
+            w = torch.ones(n, device=quant.device, dtype=quant.dtype)
+            if ov > 0 and n > ov * 2:
+                ramp = (1 - torch.cos(torch.linspace(0, 3.141592653589793, ov, device=quant.device, dtype=quant.dtype))) / 2
+                w[:ov] = ramp
+                w[n - ov:] = ramp.flip(0)
+            return w
+
+        def tile_starts(dim):
+            starts, s = [], 0
+            while s + tile_size < dim:
+                starts.append(s)
+                s += stride
+            starts.append(max(0, dim - tile_size))
+            return starts
+
+        for i0 in tile_starts(H):
+            for j0 in tile_starts(W):
+                i1, j1 = min(i0 + tile_size, H), min(j0 + tile_size, W)
+                dec = self.decode(quant[:, :, i0:i1, j0:j1])
+                th, tw = dec.shape[-2], dec.shape[-1]
+                ov_px = min(overlap * scale, th // 4, tw // 4)
+                bh = blend1d(th, ov_px)
+                bw = blend1d(tw, ov_px)
+                blend = (bh[:, None] * bw[None, :]).unsqueeze(0).unsqueeze(0)
+                oi0, oi1 = i0 * scale, i1 * scale
+                oj0, oj1 = j0 * scale, j1 * scale
+                output[:, :, oi0:oi1, oj0:oj1] += dec * blend
+                weight[:, :, oi0:oi1, oj0:oj1] += blend
+
+        return output / weight.clamp(min=1e-6)
+
+    def decode_code_tiled(self, code_b, shape=None, channel_first=True, tile_size=64, overlap=8):
+        quant_b = self.quantize.get_codebook_entry(code_b, shape, channel_first)
+        return self.decode_tiled(quant_b, tile_size=tile_size, overlap=overlap)
+
     def forward(self, input, v_patch_nums=None):
         if v_patch_nums is None:
             quant, diff, _ = self.encode(input)

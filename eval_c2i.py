@@ -27,6 +27,7 @@ if __name__ == "__main__":
     parser.add_argument("--maxpn", type=int, default=16, )
     parser.add_argument("--depth", type=int, default=24, )
     parser.add_argument("--infer_patch_nums", type=str, default="1_2_3_4_5_6_8_10_13_16", )
+    parser.add_argument("--save_dir", type=str, default=None, )
 
 
     args = parser.parse_args()
@@ -93,7 +94,7 @@ if __name__ == "__main__":
     data_sublist = data_list[global_rank::dist.get_world_size()]
     dataset = [data_sublist[i:i + args.batch_size] for i in range(0, len(data_sublist), args.batch_size)]
 
-    save_root = f'vis/eval_c2i/d{MODEL_DEPTH}_cfg{args.cfg}_shape{infer_patch_nums[-1]*16}_{len(infer_patch_nums)}step_maxpn{args.maxpn}'
+    save_root = f'{args.save_dir}/maxpn{args.maxpn}_d{MODEL_DEPTH}_cfg{args.cfg}_step{len(infer_patch_nums)}'
     os.makedirs(save_root, exist_ok=True)
     with torch.inference_mode():
         with torch.autocast('cuda', enabled=True, dtype=torch.float16, cache_enabled=True):    # using bfloat16 can be faster
@@ -104,16 +105,24 @@ if __name__ == "__main__":
                 t1 = time.time()
                 # sample
                 B = len(c)
-                recon_B3HW = var.autoregressive_infer_cfg(vqvae = vae, B=B, label_B=label_B, infer_patch_nums=infer_patch_nums, 
+                recon_B3HW, recon_all = var.autoregressive_infer_cfg(vqvae = vae, B=B, label_B=label_B, infer_patch_nums=infer_patch_nums, 
                                                           cfg=args.cfg, top_k=args.top_k, top_p=0.95, g_seed=None, 
-                                                          more_smooth=False, max_pn = args.maxpn)
+                                                          more_smooth=False, max_pn = args.maxpn, return_all=True)
 
-                for i in range(len(c)):
-                    save_image(recon_B3HW[i].unsqueeze(0), f"{save_root}/rank{global_rank}-{num * args.batch_size + i}.png", normalize=True, value_range=(-1, 1))
-                t2 = time.time()
+                for i in range(len(recon_all)):
+                    intermediate_img = recon_all[i]
+                    h,w = intermediate_img.shape[-2:]
+                    save_image(intermediate_img, f'{save_root}/recon_img_{h}_{w}.jpg', normalize=True)
+                    
+                
+                breakpoint()
 
-                if num % 5 == 0:
-                    print(f"curr step {num}, total-step{len(dataset)}, processing time: {t2-t1}s, etc. {(t2-t1)*(len(dataset)-num)}")
+                # for i in range(len(c)):
+                #     save_image(recon_B3HW[i].unsqueeze(0), f"{save_root}/rank{global_rank}-{num * args.batch_size + i}.png", normalize=True, value_range=(-1, 1))
+                # t2 = time.time()
+
+                # if num % 5 == 0:
+                #     print(f"curr step {num}, total-step{len(dataset)}, processing time: {t2-t1}s, etc. {(t2-t1)*(len(dataset)-num)}")
 
 
 

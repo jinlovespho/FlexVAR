@@ -110,11 +110,11 @@ class FlexVAR(nn.Module):
         return n_params
     
     def get_logits(self, h_or_h_and_residual: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]], cond_BD: Optional[torch.Tensor]):
-        if not isinstance(h_or_h_and_residual, torch.Tensor):
+        if not isinstance(h_or_h_and_residual, torch.Tensor): 
             h, resi = h_or_h_and_residual   # fused_add_norm must be used
             h = resi + self.blocks[-1].drop_path(h)
         else:                               # fused_add_norm is not used
-            h = h_or_h_and_residual
+            h = h_or_h_and_residual 
         return self.head(self.head_nm(h, cond_BD))
         # return self.head(self.head_nm(h.float(), cond_BD).float()).float()
 
@@ -166,7 +166,7 @@ class FlexVAR(nn.Module):
     def autoregressive_infer_cfg(
         self, vqvae, B: int, label_B: Optional[Union[int, torch.LongTensor]], infer_patch_nums,
         g_seed: Optional[int] = None, cfg=1.5, top_k=0, top_p=0.0,
-        more_smooth=False, max_pn = 16, used_llamagen_cfg=False, invalid_ids=None,
+        more_smooth=False, max_pn = 16, used_llamagen_cfg=False, invalid_ids=None, return_all=False,
     ) -> torch.Tensor:   # returns reconstructed image (B, 3, H, W) in [0, 1]
         """
         only used for inference, on autoregressive mode
@@ -178,6 +178,8 @@ class FlexVAR(nn.Module):
         :param top_p: top-p sampling
         :param more_smooth: smoothing the pred using gumbel softmax; only used in visualization, not used in FID/IS benchmarking
         """
+
+
         if g_seed is None: rng = None
         else: self.rng.manual_seed(g_seed); rng = self.rng
 
@@ -186,7 +188,7 @@ class FlexVAR(nn.Module):
         elif isinstance(label_B, int):
             label_B = torch.full((B,), fill_value=self.num_classes if label_B < 0 else label_B, device=self.lvl_1L.device)
 
-        sos = cond_BD = self.class_emb(torch.cat((label_B, torch.full_like(label_B, fill_value=self.num_classes)), dim=0))
+        sos = cond_BD = self.class_emb(torch.cat((label_B, torch.full_like(label_B, fill_value=self.num_classes)), dim=0))  # 2*b 1280
 
         pos_1LC = []
         for hw in infer_patch_nums:
@@ -195,11 +197,12 @@ class FlexVAR(nn.Module):
             pos_1LC.append(curr_pos_1LC)
         pos_1LC = torch.cat(pos_1LC, dim = 1)
         lvl_pos = pos_1LC
-
-        next_token_map = sos.unsqueeze(1).expand(2 * B, self.first_l, -1) + self.pos_start.expand(2 * B, self.first_l, -1) + lvl_pos[:, :self.first_l]
-        vae_embedding = F.normalize(vqvae.quantize.embedding.weight, p=2, dim=-1)
         
-
+        next_token_map = sos.unsqueeze(1).expand(2 * B, self.first_l, -1) + self.pos_start.expand(2 * B, self.first_l, -1) + lvl_pos[:, :self.first_l]
+        vae_embedding = F.normalize(vqvae.quantize.embedding.weight, p=2, dim=-1)   # 8912, 32 = vocab_size, Cvae
+        
+        
+        all_scale_samples = []
         cur_L = 0
         for b in self.blocks: b.attn.kv_caching(True)
         for si, pn in enumerate(infer_patch_nums):   # si: i-th segment
@@ -211,15 +214,17 @@ class FlexVAR(nn.Module):
             AdaLNSelfAttn.forward
             for b in self.blocks:
                 x = b(x=x, cond_BD=cond_BD_or_gss, attn_bias=None)
-            logits_BlV = self.get_logits(x, cond_BD)
+            
+            logits_BlV = self.get_logits(x, cond_BD)    # (2B, L, D) -> (2B, L, V) where V=vocab_size   
+            
             
             if invalid_ids is not None:
                 logits_BlV[:, :, invalid_ids] = -100.0
 
-            if not used_llamagen_cfg:
+            if not used_llamagen_cfg:   # t
                 # # cfg-var
                 t = cfg * ratio if pn <= max_pn else cfg
-                logits_BlV = (1+t) * logits_BlV[:B] - t * logits_BlV[B:]
+                logits_BlV = (1+t) * logits_BlV[:B] - t * logits_BlV[B:]    # VAR style cfg -> (B, L, V)
 
             else:
                 # cfg-llamagen
@@ -232,6 +237,14 @@ class FlexVAR(nn.Module):
             else:
                 idx_Bl = sample_with_top_k_top_p_(logits_BlV, rng=rng, top_k=top_k, top_p=top_p, num_samples=1)[:, :, 0]
 
+
+            # print(x.shape)
+            # print(logits_BlV.shape)
+            # print(idx_Bl.shape)
+            # print('')
+            # breakpoint()
+            
+            
             # if not more_smooth: # this is the default case
             #     h_BChw = self.vae_quant_proxy[0].embedding(idx_Bl)   # B, l, Cvae
             # else:   # not used when evaluating FID/IS/Precision/Recall
@@ -240,10 +253,17 @@ class FlexVAR(nn.Module):
             # print(pn, torch.isin(idx_Bl,invalid_ids.to(idx_Bl.device)).any())
             
             assert not more_smooth # this is the default case
+            if return_all:
+                z_shape_si = [idx_Bl.shape[0], 32, pn, pn]
+                if pn > 64:
+                    all_scale_samples.append(vqvae.decode_code_tiled(idx_Bl, shape=z_shape_si))
+                else:
+                    all_scale_samples.append(vqvae.decode_code(idx_Bl, shape=z_shape_si))
+
             if si != len(infer_patch_nums)-1:
                 next_hw = infer_patch_nums[si+1]
                 curr_hw = infer_patch_nums[si]
-                
+
                 curr_quant = vae_embedding[idx_Bl].reshape(B, curr_hw, curr_hw, vae_embedding.shape[-1]).permute(0,3,1,2)
                 next_quant = F.interpolate(curr_quant, size=(next_hw, next_hw), mode='bicubic')
                 next_quant = next_quant.reshape(B, curr_quant.shape[1], -1).permute(0,2,1)
@@ -252,9 +272,14 @@ class FlexVAR(nn.Module):
                 next_token_map = next_token_map.repeat(2, 1, 1)   # double the batch sizes due to CFG
 
         z_shape = [logits_BlV.shape[0], 32, infer_patch_nums[-1], infer_patch_nums[-1]]
-        samples = vqvae.decode_code(idx_Bl, shape=z_shape)
+        if infer_patch_nums[-1] > 64:
+            samples = vqvae.decode_code_tiled(idx_Bl, shape=z_shape)
+        else:
+            samples = vqvae.decode_code(idx_Bl, shape=z_shape)
 
         for b in self.blocks: b.attn.kv_caching(False)
+        if return_all:
+            return samples, all_scale_samples
         return samples
     
     def forward(self, label_B: torch.LongTensor, x_BLCv_wo_first_l: torch.Tensor, infer_patch_nums) -> torch.Tensor:  # returns logits_BLV
